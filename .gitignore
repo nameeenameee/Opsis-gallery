@@ -4,6 +4,7 @@
 # Generated pipeline images and local CLI output
 /app_cache/*
 /gallery_output/
+/stickers/
 /cli_output.jpg
 
 # Local editor and operating-system files
