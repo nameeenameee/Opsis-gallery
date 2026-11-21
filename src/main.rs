@@ -1,7 +1,4 @@
-mod cli;
-mod engine;
-mod lifecycle;
-mod state;
+use opsis_pipeline_demo::{cli, engine, lifecycle, state};
 
 use engine::PipelineEngine;
 use lifecycle::ImageLifecycleManager;

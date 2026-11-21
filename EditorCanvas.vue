@@ -9,6 +9,7 @@ interface EditState {
   crop: { x: number; y: number; width: number; height: number } | null;
   exposure: number;
   temperature: number;
+  tint: number;
   brightness: number;
   contrast: number;
   saturation: number;
@@ -16,6 +17,12 @@ interface EditState {
   rotation_degrees: number;
   strokes: unknown[];
   stickers: Sticker[];
+}
+
+interface RenderedPreviewResponse {
+  width: number;
+  height: number;
+  rgba: number[];
 }
 
 interface Sticker {
@@ -35,6 +42,7 @@ const currentState = ref<EditState>({
   crop: null,
   exposure: 0.0,
   temperature: 6500.0,
+  tint: 0.0,
   brightness: 0.0,
   contrast: 1.0,
   saturation: 1.0,
@@ -44,13 +52,10 @@ const currentState = ref<EditState>({
   stickers: []
 });
 
-let canvasWidth = 0;
-let canvasHeight = 0;
+let previewTimer: ReturnType<typeof setTimeout> | null = null;
 
 async function openImage(path: string) {
   const [w, h] = await invoke<[number, number]>('init_editor', { path });
-  canvasWidth = w;
-  canvasHeight = h;
   if (canvasRef.value) {
     canvasRef.value.width = w;
     canvasRef.value.height = h;
@@ -58,18 +63,29 @@ async function openImage(path: string) {
   await updatePreview();
 }
 
+function schedulePreviewUpdate() {
+  if (previewTimer) clearTimeout(previewTimer);
+  previewTimer = setTimeout(() => {
+    void updatePreview();
+  }, 25);
+}
+
 async function updatePreview() {
   if (!canvasRef.value) return;
 
-  // Receives raw binary RGBA array directly
-  const rawBytes = await invoke<number[]>('render_live_preview', {
+  const { width, height, rgba } = await invoke<RenderedPreviewResponse>('render_live_preview', {
     editState: currentState.value
   });
 
+  if (canvasRef.value.width !== width || canvasRef.value.height !== height) {
+    canvasRef.value.width = width;
+    canvasRef.value.height = height;
+  }
+
   const ctx = canvasRef.value.getContext('2d');
   if (ctx) {
-    const clamped = new Uint8ClampedArray(rawBytes);
-    const imgData = new ImageData(clamped, canvasWidth, canvasHeight);
+    const clamped = new Uint8ClampedArray(rgba);
+    const imgData = new ImageData(clamped, width, height);
     ctx.putImageData(imgData, 0, 0);
   }
 }
@@ -160,7 +176,7 @@ watch(selectedSticker, (sticker) => {
         max="3" 
         step="0.1" 
         v-model.number="currentState.exposure" 
-        @input="updatePreview" 
+        @input="schedulePreviewUpdate" 
       />
 
       <label>Rotation: {{ currentState.rotation_degrees }}°</label>
@@ -170,7 +186,7 @@ watch(selectedSticker, (sticker) => {
         max="180" 
         step="1" 
         v-model.number="currentState.rotation_degrees"
-        @input="updatePreview" 
+        @input="schedulePreviewUpdate" 
       />
 
       <div class="sticker-preview">

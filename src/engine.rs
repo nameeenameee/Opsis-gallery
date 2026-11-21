@@ -29,9 +29,13 @@ impl PipelineEngine {
     pub fn render(source: &RgbaImage, state: &EditState) -> RgbaImage {
         let mut buffer = source.clone();
 
-        // 1. Safe ROI crop
+        // 1. Safe ROI crop (explicit pixel crop takes precedence over normalized crop)
         if let Some(crop) = &state.crop {
             buffer = Self::apply_crop(&buffer, crop);
+        } else if let Some(norm_crop) = state.normalized_crop {
+            let (w, h) = buffer.dimensions();
+            let crop = norm_crop.to_crop_area(w, h);
+            buffer = Self::apply_crop(&buffer, &crop);
         }
 
         // 2. Geometric rotation
@@ -64,6 +68,7 @@ impl PipelineEngine {
     fn is_color_identity(state: &EditState) -> bool {
         state.exposure.abs() <= 0.0001
             && (state.temperature - 6500.0).abs() <= 0.01
+            && state.tint.abs() <= 0.0001
             && state.brightness.abs() <= 0.0001
             && (state.contrast - 1.0).abs() <= 0.0001
             && (state.saturation - 1.0).abs() <= 0.0001
@@ -96,54 +101,46 @@ impl PipelineEngine {
 
         let exposure_mult = 2.0_f32.powf(state.exposure);
         let (r_temp, g_temp, b_temp) = Self::kelvin_to_rgb(state.temperature);
+        let g_tint = (1.0 - state.tint.clamp(-0.9, 0.9) * 0.5).clamp(0.1, 2.0);
+        let r_gain = exposure_mult * r_temp;
+        let g_gain = exposure_mult * g_temp * g_tint;
+        let b_gain = exposure_mult * b_temp;
+
+        let contrast = state.contrast.max(0.1);
+        let adjust_hsv = (contrast - 1.0).abs() > 0.0001
+            || state.brightness.abs() > 0.0001
+            || (state.saturation - 1.0).abs() > 0.001
+            || state.vibrance.abs() > 0.001;
+        let adjust_sat_vib =
+            (state.saturation - 1.0).abs() > 0.001 || state.vibrance.abs() > 0.001;
 
         buffer.par_chunks_exact_mut(stride).for_each(|scanline| {
             for pixel in scanline.chunks_exact_mut(4) {
-                let mut r = pixel[0] as f32 / 255.0;
-                let mut g = pixel[1] as f32 / 255.0;
-                let mut b = pixel[2] as f32 / 255.0;
+                let mut r = Self::srgb_to_linear(pixel[0] as f32 / 255.0);
+                let mut g = Self::srgb_to_linear(pixel[1] as f32 / 255.0);
+                let mut b = Self::srgb_to_linear(pixel[2] as f32 / 255.0);
 
-                // sRGB to Linear RGB
-                r = Self::srgb_to_linear(r);
-                g = Self::srgb_to_linear(g);
-                b = Self::srgb_to_linear(b);
+                // Exposure and White Balance (Temperature + Tint) in Linear RGB
+                r = Self::linear_to_srgb((r * r_gain).max(0.0));
+                g = Self::linear_to_srgb((g * g_gain).max(0.0));
+                b = Self::linear_to_srgb((b * b_gain).max(0.0));
 
-                // Exposure and White Balance multipliers
-                r *= exposure_mult * r_temp;
-                g *= exposure_mult * g_temp;
-                b *= exposure_mult * b_temp;
+                // Single-pass HSV adjustment for Contrast/Brightness (V) and Saturation/Vibrance (S)
+                if adjust_hsv {
+                    let (h_val, mut s_val, mut v_val) =
+                        Self::rgb_to_hsv(r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0));
 
-                // Linear RGB back to sRGB
-                r = Self::linear_to_srgb(r);
-                g = Self::linear_to_srgb(g);
-                b = Self::linear_to_srgb(b);
+                    v_val = ((v_val - 0.5) * contrast + 0.5 + state.brightness).clamp(0.0, 1.0);
 
-                // Adjust value instead of each RGB channel independently so
-                // reducing contrast does not desaturate the image.
-                let contrast = state.contrast.max(0.1);
-                let (h_val, s_val, mut v_val) = Self::rgb_to_hsv(r, g, b);
-                v_val = (v_val - 0.5) * contrast + 0.5 + state.brightness;
-                let (contrasted_r, contrasted_g, contrasted_b) =
-                    Self::hsv_to_rgb(h_val, s_val, v_val.clamp(0.0, 1.0));
-                r = contrasted_r;
-                g = contrasted_g;
-                b = contrasted_b;
-
-                r = r.clamp(0.0, 1.0);
-                g = g.clamp(0.0, 1.0);
-                b = b.clamp(0.0, 1.0);
-
-                // Saturation & Vibrance in HSV space
-                if (state.saturation - 1.0).abs() > 0.001 || state.vibrance.abs() > 0.001 {
-                    let (h_val, mut s_val, v_val) = Self::rgb_to_hsv(r, g, b);
-                    s_val *= state.saturation;
-
-                    if state.vibrance >= 0.0 {
-                        s_val += state.vibrance * s_val * (1.0 - s_val);
-                    } else {
-                        s_val *= 1.0 + state.vibrance;
+                    if adjust_sat_vib {
+                        s_val *= state.saturation.max(0.0);
+                        if state.vibrance >= 0.0 {
+                            s_val += state.vibrance * s_val * (1.0 - s_val);
+                        } else {
+                            s_val *= (1.0 + state.vibrance).max(0.0);
+                        }
+                        s_val = s_val.clamp(0.0, 1.0);
                     }
-                    s_val = s_val.clamp(0.0, 1.0);
 
                     let (new_r, new_g, new_b) = Self::hsv_to_rgb(h_val, s_val, v_val);
                     r = new_r;
@@ -159,34 +156,46 @@ impl PipelineEngine {
     }
 
     pub fn apply_preset(buffer: &mut RgbaImage, preset: Preset) {
+        let (width, _) = buffer.dimensions();
+        let stride = (width * 4) as usize;
+        if stride == 0 {
+            return;
+        }
+
         match preset {
-            Preset::None => {}
             Preset::Monochrome => {
-                buffer.par_chunks_exact_mut(4).for_each(|pixel| {
-                    let lum = (0.299 * pixel[0] as f32
-                        + 0.587 * pixel[1] as f32
-                        + 0.114 * pixel[2] as f32) as u8;
-                    pixel[0] = lum;
-                    pixel[1] = lum;
-                    pixel[2] = lum;
+                buffer.par_chunks_exact_mut(stride).for_each(|scanline| {
+                    for pixel in scanline.chunks_exact_mut(4) {
+                        let lum = (0.299 * pixel[0] as f32
+                            + 0.587 * pixel[1] as f32
+                            + 0.114 * pixel[2] as f32) as u8;
+                        pixel[0] = lum;
+                        pixel[1] = lum;
+                        pixel[2] = lum;
+                    }
                 });
             }
             Preset::Sepia => {
-                buffer.par_chunks_exact_mut(4).for_each(|pixel| {
-                    let (r, g, b) = (pixel[0] as f32, pixel[1] as f32, pixel[2] as f32);
-                    pixel[0] = ((r * 0.393) + (g * 0.769) + (b * 0.189)).min(255.0) as u8;
-                    pixel[1] = ((r * 0.349) + (g * 0.686) + (b * 0.168)).min(255.0) as u8;
-                    pixel[2] = ((r * 0.272) + (g * 0.534) + (b * 0.131)).min(255.0) as u8;
+                buffer.par_chunks_exact_mut(stride).for_each(|scanline| {
+                    for pixel in scanline.chunks_exact_mut(4) {
+                        let (r, g, b) = (pixel[0] as f32, pixel[1] as f32, pixel[2] as f32);
+                        pixel[0] = ((r * 0.393) + (g * 0.769) + (b * 0.189)).min(255.0) as u8;
+                        pixel[1] = ((r * 0.349) + (g * 0.686) + (b * 0.168)).min(255.0) as u8;
+                        pixel[2] = ((r * 0.272) + (g * 0.534) + (b * 0.131)).min(255.0) as u8;
+                    }
                 });
             }
             Preset::Vintage => {
-                buffer.par_chunks_exact_mut(4).for_each(|pixel| {
-                    let (r, g, b) = (pixel[0] as f32, pixel[1] as f32, pixel[2] as f32);
-                    pixel[0] = ((r * 0.9) + 20.0).min(255.0) as u8;
-                    pixel[1] = ((g * 0.85) + 15.0).min(255.0) as u8;
-                    pixel[2] = (b * 0.75).min(255.0) as u8;
+                buffer.par_chunks_exact_mut(stride).for_each(|scanline| {
+                    for pixel in scanline.chunks_exact_mut(4) {
+                        let (r, g, b) = (pixel[0] as f32, pixel[1] as f32, pixel[2] as f32);
+                        pixel[0] = ((r * 0.9) + 20.0).min(255.0) as u8;
+                        pixel[1] = ((g * 0.85) + 15.0).min(255.0) as u8;
+                        pixel[2] = (b * 0.75).min(255.0) as u8;
+                    }
                 });
             }
+            _ => {}
         }
     }
 

@@ -59,14 +59,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     println!("Input:  {}", options.input.display());
     println!("Output: {}", options.output.display());
     println!(
-        "Edit: rotation={}°, exposure={}, contrast={}, brightness={}, saturation={}, vibrance={}, temperature={}",
+        "Edit: rotation={}°, exposure={}, contrast={}, brightness={}, saturation={}, vibrance={}, temperature={}K, tint={}",
         state.rotation_degrees,
         state.exposure,
         state.contrast,
         state.brightness,
         state.saturation,
         state.vibrance,
-        state.temperature
+        state.temperature,
+        state.tint
     );
     Ok(())
 }
@@ -97,6 +98,7 @@ where
             "--saturation" => state.saturation = parse_value(&mut args, &argument)?,
             "--vibrance" => state.vibrance = parse_value(&mut args, &argument)?,
             "--temperature" => state.temperature = parse_value(&mut args, &argument)?,
+            "--tint" => state.tint = parse_value(&mut args, &argument)?,
             "--crop" => state.crop = Some(parse_crop(&next_value(&mut args, &argument)?)?),
             "--session" => session_id = Some(next_value(&mut args, &argument)?),
             "--save-session" => save_session = Some(next_value(&mut args, &argument)?),
@@ -226,16 +228,19 @@ fn usage() -> String {
                --crop x,y,w,h       Crop rectangle\n\
                    --session <id>    Load saved edit state from app_cache/<id>.json\n\
                    --save-session <id> Save edit state to app_cache/<id>.json\n\
-                   --preset <name>   natural_clean, vivid_landscape, warm_sunlight, classic_bw\n\
+                   --preset <name>   natural_clean, vivid_landscape, warm_sunlight, soft_pastel,\n\
+                                     vintage_90s, cinematic_cool, cyber_street, dark_moody,\n\
+                                     classic_bw, noir_dramatic, sepia, vintage, monochrome\n\
                    --stroke x,y:x,y  Add a persistent red freehand stroke\n\
                    --sticker x,y,w,h,r,g,b,a  Add a persistent color sticker\n\
                --rotate <degrees>  Rotation angle\n\
-               --exposure <value>  Exposure in EV\n\
-               --contrast <value>  Contrast (-1 to 1)\n\
-               --brightness <value> Brightness (-1 to 1)\n\
-               --saturation <value> Saturation (-1 to 1)\n\
+               --exposure <value>  Exposure in EV (-3 to 3)\n\
+               --contrast <value>  Contrast multiplier (0.1 to 2, default 1)\n\
+               --brightness <value> Brightness (-0.5 to 0.5)\n\
+               --saturation <value> Saturation multiplier (0 to 2, default 1)\n\
                --vibrance <value>  Vibrance (-1 to 1)\n\
-               --temperature <value> Temperature (-1 to 1)\n\
+               --temperature <kelvin> Color temperature (2000 to 12000, default 6500)\n\
+               --tint <value>      Green/magenta tint (-1 to 1, default 0)\n\
            -h, --help              Show this help",
     )
 }

@@ -10,7 +10,7 @@ pub mod sticker_extractor;
 mod tests {
     use super::engine::PipelineEngine;
     use super::lifecycle::LifecycleManager;
-    use super::state::{CropArea, EditState, FreehandStroke, Preset};
+    use super::state::{CropArea, EditState, FreehandStroke, NormalizedCrop, Preset};
     use image::{ImageBuffer, Rgba, RgbaImage};
     use std::path::Path;
     use std::sync::mpsc;
@@ -187,5 +187,58 @@ mod tests {
             .expect("Should receive notification channel message");
         assert_eq!(path, msg);
         assert!(Path::new(&path).exists());
+    }
+
+    #[test]
+    fn test_tint_adjustment() {
+        let img = ImageBuffer::from_pixel(1, 1, Rgba([128, 128, 128, 255]));
+        let mut warm_magenta = EditState::default();
+        warm_magenta.tint = 0.5;
+        let rendered = PipelineEngine::render(&img, &warm_magenta);
+        let pixel = rendered.get_pixel(0, 0);
+        assert!(pixel[1] < pixel[0] && pixel[1] < pixel[2]);
+    }
+
+    #[test]
+    fn test_normalized_crop() {
+        let img = create_test_pattern(200, 100);
+        let mut state = EditState::default();
+        state.normalized_crop = Some(NormalizedCrop {
+            x: 0.25,
+            y: 0.5,
+            width: 0.5,
+            height: 0.5,
+        });
+
+        let rendered = PipelineEngine::render(&img, &state);
+        assert_eq!(rendered.dimensions(), (100, 50));
+    }
+
+    #[test]
+    fn test_theory_presets_parse_and_apply() {
+        let mut state = EditState::default();
+        let classic = Preset::parse("classic_bw").expect("classic_bw should parse");
+        classic.apply(&mut state);
+        assert_eq!(state.saturation, 0.0);
+
+        let img = create_test_pattern(16, 16);
+        let rendered = PipelineEngine::render(&img, &state);
+        let p = rendered.get_pixel(5, 5);
+        assert_eq!(p[0], p[1]);
+        assert_eq!(p[1], p[2]);
+
+        for name in [
+            "natural_clean",
+            "vivid_landscape",
+            "warm_sunlight",
+            "soft_pastel",
+            "vintage_90s",
+            "cinematic_cool",
+            "cyber_street",
+            "dark_moody",
+            "noir_dramatic",
+        ] {
+            assert!(Preset::parse(name).is_some(), "missing preset: {name}");
+        }
     }
 }

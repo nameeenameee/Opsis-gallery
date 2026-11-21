@@ -189,6 +189,12 @@ impl eframe::App for LiveBenchApp {
 
                     changed |= ui
                         .add(
+                            egui::Slider::new(&mut self.state.tint, -1.0..=1.0).text("Tint"),
+                        )
+                        .changed();
+
+                    changed |= ui
+                        .add(
                             egui::Slider::new(&mut self.state.rotation_degrees, -180.0..=180.0)
                                 .text("Rotation (°)"),
                         )
@@ -212,7 +218,7 @@ impl eframe::App for LiveBenchApp {
                     // Persistent Left Preview Box
                     egui::Frame::group(ui.style())
                         .fill(egui::Color32::from_gray(24))
-                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_gray(70)))
+                        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_gray(70)))
                         .inner_margin(8.0)
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
@@ -414,7 +420,7 @@ impl eframe::App for LiveBenchApp {
                         ui.painter().rect_stroke(
                             overlay_rect,
                             2.0,
-                            egui::Stroke::new(1.5, egui::Color32::WHITE),
+                            egui::Stroke::new(1.5_f32, egui::Color32::WHITE),
                         );
                     }
                 }

@@ -25,18 +25,29 @@ pub mod tauri_bindings {
         Ok(dims)
     }
 
+    #[derive(Debug, Serialize)]
+    pub struct RenderedPreviewResponse {
+        pub width: u32,
+        pub height: u32,
+        pub rgba: Vec<u8>,
+    }
+
     #[tauri::command]
     pub fn render_live_preview(
         edit_state: EditState,
         state: State<'_, AppState>,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<RenderedPreviewResponse, String> {
         let lock = state.editor.lock().map_err(|e| e.to_string())?;
         let session = lock.as_ref().ok_or("No active editor session found")?;
 
         let preview = session.render_preview(&edit_state);
-        let rgba_bytes = preview.into_raw();
+        let (width, height) = preview.dimensions();
 
-        Ok(rgba_bytes)
+        Ok(RenderedPreviewResponse {
+            width,
+            height,
+            rgba: preview.into_raw(),
+        })
     }
 
     #[derive(Debug, Serialize)]
