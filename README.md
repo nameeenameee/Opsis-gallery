@@ -23,86 +23,101 @@ rendering previews or exporting full-resolution copies.
   (`mono`/`bw`).
 - Parallel pixel processing with `rayon`.
 
-## Description on how to use the code
+## Description on how to implement the code into the main framework
 
-### Prerequisites
+This crate is designed to drop into a **Tauri 2 + Vue** desktop application.
 
-Install [Rust and Cargo](https://rustup.rs/). On first build, `ort` will
-download ONNX Runtime binaries automatically (configured via `ort` features in
-`Cargo.toml`).
+### 1. Add the crate dependency (`src-tauri/Cargo.toml`)
 
-### 1. Command-line interface (CLI)
+Point your Tauri backend at this crate with the `tauri-ipc` feature enabled so
+the IPC commands in [src/commands.rs](src/commands.rs) are compiled:
 
-Pass `--input` (or `-i`) and any combination of edit flags:
-
-```bash
-cargo run --release -- --input photo.jpg --output edited.jpg \
-  --rotate 15 --exposure 0.3 --contrast 1.2 --saturation 1.4
+```toml
+[dependencies]
+opsis_pipeline_demo = { path = "../Opsis-gallery", features = ["tauri-ipc"] }
 ```
 
-Run `cargo run -- --help` to list all options. Key flags:
+### 2. Register state and IPC handlers (`src-tauri/src/lib.rs` or `main.rs`)
 
-- `-i, --input <path>`: input image (also accepted as a positional argument).
-- `-o, --output <path>`: output image path (defaults to `cli_output.jpg`).
-- `--preview <pixels>`: resize the input so its longest edge is at most `<pixels>` before rendering.
-- `--preset <name>`: apply a built-in color preset.
-- `--crop x,y,w,h`: crop to a pixel rectangle.
-- `--rotate <degrees>`: rotate around the image center.
-- `--exposure <value>`: exposure in EV (`-3` to `3`).
-- `--contrast <value>`: contrast multiplier (`0.1` to `2`, default `1`).
-- `--brightness <value>`: brightness offset (`-0.5` to `0.5`).
-- `--saturation <value>`: saturation multiplier (`0` to `2`, default `1`).
-- `--vibrance <value>`: vibrance (`-1` to `1`).
-- `--temperature <kelvin>`: color temperature (`2000` to `12000`, default `6500`).
-- `--tint <value>`: green/magenta tint (`-1` to `1`, default `0`).
-- `--stroke x,y:x,y`: add a red freehand stroke.
-- `--sticker x,y,w,h,r,g,b,a`: add a colored RGBA rectangle sticker.
-- `--session <id>`: load saved edit state from `app_cache/<id>.json`.
-- `--save-session <id>`: save edit state and a 1080p preview to `app_cache/`.
+Manage `AppState` and expose the six commands from
+`opsis_pipeline_demo::commands::tauri_bindings`:
 
-If you run `cargo run --release` with no arguments, it runs the built-in demo
-workflow (`run_demo` in [src/main.rs](src/main.rs)), which exercises preview
-rendering, session saving, full-resolution copy export, and revert.
+```rust
+use std::sync::Mutex;
+use opsis_pipeline_demo::commands::tauri_bindings::{
+    self, AppState,
+};
 
-### 2. Interactive live preview & sticker extractor (`egui`)
-
-Run the `live_sliders` example to open a desktop window with real-time sliders,
-preset buttons, and click-to-extract sticker testing:
-
-```bash
-cargo run --release --example live_sliders -- path/to/photo.jpg
+pub fn run() {
+    tauri::Builder::default()
+        .manage(AppState {
+            editor: Mutex::new(None),
+        })
+        .invoke_handler(tauri::generate_handler![
+            tauri_bindings::init_editor,
+            tauri_bindings::render_live_preview,
+            tauri_bindings::extract_sticker,
+            tauri_bindings::save_sticker,
+            tauri_bindings::copy_sticker_to_clipboard,
+            tauri_bindings::close_editor,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
 ```
 
-If no path is passed (or the file cannot be opened), it falls back to
-`cli_output.jpg` or generates a synthetic 1920x1080 test image. Extracted
-stickers can be copied to the clipboard or saved as PNGs into `./stickers/`.
+What each command does:
 
-### 3. Using as a Rust library
+- `init_editor(path)` — loads the master image into an [`EditorSession`](src/session.rs), builds a 1080px proxy buffer, and returns `(width, height)`.
+- `render_live_preview(edit_state)` — runs `PipelineEngine::render` on the proxy buffer and returns `{ width, height, rgba }`.
+- `extract_sticker(seed_u, seed_v)` — runs cached YOLO segmentation (or region-grow fallback) at normalized coordinates `[0.0, 1.0]` and returns bounds + RGBA cutout bytes.
+- `save_sticker(image, width, height)` — writes an extracted sticker PNG to `./stickers/sticker-<uuid>.png`.
+- `copy_sticker_to_clipboard(image, width, height)` — copies the RGBA sticker to the system clipboard via `arboard`.
+- `close_editor()` — drops the active `EditorSession` from `AppState`.
 
-The core types are exposed from [src/lib.rs](src/lib.rs):
+### 3. Provide the ONNX segmentation model
 
-- **Direct rendering**: build an [`EditState`](src/state.rs) and call
-  [`PipelineEngine::render(&image, &state)`](src/engine.rs).
-- **Interactive proxy session**: create an [`EditorSession::new(path)`](src/session.rs)
-  to keep a 1080p proxy buffer in memory for fast `render_preview(&state)` calls,
-  `extract_sticker(seed_u, seed_v)` queries, and full-resolution
-  `export_master(&state)`.
-- **Persistence & export**: use [`ImageLifecycleManager`](src/lifecycle.rs)
-  (`handle_save`, `load_state`, `handle_save_as_copy`, `handle_revert`) to
-  manage JSON state files, cached previews, and UUID-named exports.
+`find_yolo_model()` in [src/sticker_extractor.rs](src/sticker_extractor.rs)
+looks for the model in this order:
 
-### 4. Tauri IPC & Vue frontend
+1. `models/yolo11n-seg.onnx`
+2. `models/yolo11n-seg-int8.onnx`
+3. `../models/yolo11n-seg.onnx`
+4. `<CARGO_MANIFEST_DIR>/models/yolo11n-seg.onnx`
 
-Optional Tauri command bindings (`init_editor`, `render_live_preview`,
-`extract_sticker`, `save_sticker`, `copy_sticker_to_clipboard`, `close_editor`)
-live in [src/commands.rs](src/commands.rs) behind the `tauri-ipc` Cargo feature:
+Ensure `models/yolo11n-seg.onnx` is available at one of those paths (or bundled
+with your Tauri app). If no model is found, sticker extraction automatically
+falls back to `extract_fallback_region_grow`.
 
-```bash
-cargo check --features tauri-ipc
-```
+### 4. Wire up the Vue frontend
 
-A matching reference Vue component is provided in
-[frontend/EditorCanvas.vue](frontend/EditorCanvas.vue).
+Copy or adapt [frontend/EditorCanvas.vue](frontend/EditorCanvas.vue) into your
+Vue app's components directory. It expects `@tauri-apps/api/core` (`invoke`) and
+demonstrates:
+
+- Opening an image with `init_editor` and debounced `render_live_preview` updates
+  drawn onto a `<canvas>` via `ImageData`.
+- Click-to-extract stickers via `extract_sticker` using normalized canvas
+  coordinates (`seedU`, `seedV`).
+- Sticker preview, `save_sticker`, and `copy_sticker_to_clipboard`.
+
+### 5. Hook up full-resolution export & persistence
+
+For Save, Save as Copy, and Revert actions in your main backend, use:
+
+- [`EditorSession::export_master(&state)`](src/session.rs) to re-open the
+  original file and render `EditState` at full resolution.
+- [`ImageLifecycleManager`](src/lifecycle.rs) (`handle_save`, `load_state`,
+  `handle_save_as_copy`, `handle_revert`) to persist `EditState` JSON + 1080p
+  previews in `app_cache/`, export UUID-named JPGs, and notify an
+  `mpsc::Sender<String>` channel for downstream AI indexing.
+
+## Quick start (standalone CLI & live demo)
+
+- **CLI**: `cargo run --release -- --input photo.jpg --output edited.jpg --exposure 0.3` (run `cargo run -- --help` for all flags).
+- **Default demo**: `cargo run --release` (runs `run_demo` in [src/main.rs](src/main.rs)).
+- **Interactive `egui` slider & sticker demo**: `cargo run --release --example live_sliders -- <image_path>`.
+- **Feature check for Tauri IPC**: `cargo check --features tauri-ipc`.
 
 ## Pipeline order
 
@@ -144,9 +159,6 @@ are ignored via `.gitignore`:
 - `cli_output.jpg`: the CLI's default output.
 
 ## Testing
-
-Run the unit test suite (covers rendering, color precision, cropping, rotation,
-presets, strokes, lifecycle persistence, and sticker extraction):
 
 ```bash
 cargo test
