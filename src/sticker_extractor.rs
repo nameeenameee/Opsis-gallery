@@ -418,8 +418,10 @@ pub fn extract_sticker_from_seed(
     color_tolerance: u32,
     edge_stop_threshold: u8,
 ) -> Option<ExtractedSticker> {
-    if let Some(cache) = YoloDetectionCache::build(proxy) {
-        return cache.extract_at(proxy, seed_u, seed_v);
+    if let Some(cache) = EdgeSamCache::build(proxy) {
+        if let Some(sticker) = cache.extract_at(proxy, seed_u, seed_v) {
+            return Some(sticker);
+        }
     }
     extract_fallback_region_grow(proxy, seed_u, seed_v, color_tolerance, edge_stop_threshold)
 }
