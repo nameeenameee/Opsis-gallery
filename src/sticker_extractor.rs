@@ -12,6 +12,14 @@ const PROTO_DIM: usize = 160;
 const NUM_CLASSES: usize = 80;
 const NUM_MASKS: usize = 32;
 const NUM_ANCHORS: usize = 8400;
+const EDGESAM_DIM: u32 = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentationBackend {
+    Yolo,
+    EdgeSam,
+    RegionGrow,
+}
 
 #[derive(Debug, Clone)]
 pub struct ExtractedSticker {
@@ -514,4 +522,243 @@ pub fn extract_fallback_region_grow(
         ),
         image: sticker_img,
     })
+}
+
+
+static EDGESAM_ENCODER_SESSION: OnceLock<Result<Mutex<Session>, String>> = OnceLock::new();
+static EDGESAM_DECODER_SESSION: OnceLock<Result<Mutex<Session>, String>> = OnceLock::new();
+
+fn find_edgesam_model(candidates: &[&str]) -> Option<PathBuf> {
+    for rel in candidates {
+        let p = PathBuf::from(rel);
+        if p.exists() {
+            return Some(p);
+        }
+        let parent = PathBuf::from("..").join(rel);
+        if parent.exists() {
+            return Some(parent);
+        }
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel);
+        if manifest.exists() {
+            return Some(manifest);
+        }
+    }
+    None
+}
+
+fn load_ort_session(model_path: &PathBuf) -> Result<Mutex<Session>, String> {
+    let environment = get_ort_environment()?;
+    let session = Session::builder(environment)
+        .map_err(|e| format!("ORT Session::builder failed: {e}"))?
+        .with_intra_threads(4)
+        .map_err(|e| format!("ORT with_intra_threads failed: {e}"))?
+        .commit_from_file(model_path)
+        .map_err(|e| format!("ORT commit_from_file failed: {e}"))?;
+    Ok(Mutex::new(session))
+}
+
+fn get_edgesam_encoder_session() -> Result<&'static Mutex<Session>, String> {
+    let res = EDGESAM_ENCODER_SESSION.get_or_init(|| {
+        let path = find_edgesam_model(&[
+            "models/edge_sam_encoder.onnx",
+            "models/edge_sam_3x_encoder.onnx",
+            "models/edgesam_encoder.onnx",
+        ])
+        .ok_or_else(|| {
+            format!(
+                "EdgeSAM encoder not found (expected models/edge_sam_encoder.onnx, models/edge_sam_3x_encoder.onnx, or models/edgesam_encoder.onnx)"
+            )
+        })?;
+        load_ort_session(&path)
+    });
+    res.as_ref().map_err(Clone::clone)
+}
+
+fn get_edgesam_decoder_session() -> Result<&'static Mutex<Session>, String> {
+    let res = EDGESAM_DECODER_SESSION.get_or_init(|| {
+        let path = find_edgesam_model(&[
+            "models/edge_sam_decoder.onnx",
+            "models/edge_sam_3x_decoder.onnx",
+            "models/edgesam_decoder.onnx",
+        ])
+        .ok_or_else(|| {
+            format!(
+                "EdgeSAM decoder not found (expected models/edge_sam_decoder.onnx, models/edge_sam_3x_decoder.onnx, or models/edgesam_decoder.onnx)"
+            )
+        })?;
+        load_ort_session(&path)
+    });
+    res.as_ref().map_err(Clone::clone)
+}
+
+/// Cached per-image EdgeSAM encoder embeddings
+#[derive(Debug, Clone)]
+pub struct EdgeSamCache {
+    pub orig_w: u32,
+    pub orig_h: u32,
+    pub scale: f32,
+    pub embeddings: Vec<f32>, // [1, 256, 64, 64]
+}
+
+impl EdgeSamCache {
+    pub fn build(src: &RgbaImage) -> Option<Self> {
+        let session_mutex = match get_edgesam_encoder_session() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("[EdgeSAM] {e}");
+                return None;
+            }
+        };
+
+        let (orig_w, orig_h) = src.dimensions();
+        if orig_w == 0 || orig_h == 0 {
+            return None;
+        }
+
+        let scale = EDGESAM_DIM as f32 / orig_w.max(orig_h) as f32;
+        let nw = (orig_w as f32 * scale).round().max(1.0) as u32;
+        let nh = (orig_h as f32 * scale).round().max(1.0) as u32;
+        let resized = image::imageops::resize(src, nw, nh, FilterType::Triangle);
+
+        // ImageNet normalization + zero-padding to 1024x1024
+        const MEAN: [f32; 3] = [123.675, 116.28, 103.53];
+        const STD: [f32; 3] = [58.395, 57.12, 57.375];
+
+        let mut input = vec![0.0_f32; 3 * EDGESAM_DIM as usize * EDGESAM_DIM as usize];
+        let plane = EDGESAM_DIM as usize * EDGESAM_DIM as usize;
+        for y in 0..nh {
+            for x in 0..nw {
+                let p = resized.get_pixel(x, y);
+                let idx = y as usize * EDGESAM_DIM as usize + x as usize;
+                input[idx] = (p[0] as f32 - MEAN[0]) / STD[0];
+                input[plane + idx] = (p[1] as f32 - MEAN[1]) / STD[1];
+                input[2 * plane + idx] = (p[2] as f32 - MEAN[2]) / STD[2];
+            }
+        }
+
+        let input_tensor = TensorRef::from_array_view((
+            [1usize, 3, EDGESAM_DIM as usize, EDGESAM_DIM as usize],
+            input.as_slice(),
+        ))
+        .ok()?;
+        let mut session = session_mutex.lock().ok()?;
+        let outputs = session.run(ort::inputs![input_tensor]).ok()?;
+        let (_, emb_data) = outputs[0].try_extract_tensor::<f32>().ok()?;
+
+        Some(Self {
+            orig_w,
+            orig_h,
+            scale,
+            embeddings: emb_data.to_vec(),
+        })
+    }
+
+    pub fn extract_at(&self, src: &RgbaImage, seed_u: f32, seed_v: f32) -> Option<ExtractedSticker> {
+        let session_mutex = match get_edgesam_decoder_session() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("[EdgeSAM] {e}");
+                return None;
+            }
+        };
+
+        let px = (seed_u.clamp(0.0, 1.0) * self.orig_w as f32 * self.scale)
+            .clamp(0.0, (EDGESAM_DIM - 1) as f32);
+        let py = (seed_v.clamp(0.0, 1.0) * self.orig_h as f32 * self.scale)
+            .clamp(0.0, (EDGESAM_DIM - 1) as f32);
+
+        let point_coords = [px, py];
+        let point_labels = [1.0_f32];
+
+        let emb_tensor =
+            TensorRef::from_array_view(([1usize, 256, 64, 64], self.embeddings.as_slice())).ok()?;
+        let coords_tensor =
+            TensorRef::from_array_view(([1usize, 1, 2], point_coords.as_slice())).ok()?;
+        let labels_tensor =
+            TensorRef::from_array_view(([1usize, 1], point_labels.as_slice())).ok()?;
+
+        let mut session = session_mutex.lock().ok()?;
+        let outputs = session
+            .run(ort::inputs![
+                "image_embeddings" => emb_tensor,
+                "point_coords" => coords_tensor,
+                "point_labels" => labels_tensor
+            ])
+            .ok()?;
+
+        let (scores_shape, scores_data) = outputs[0].try_extract_tensor::<f32>().ok()?;
+        let (masks_shape, masks_data) = outputs[1].try_extract_tensor::<f32>().ok()?;
+
+        let num_masks = *scores_shape.last().unwrap_or(&1) as usize;
+        let mask_h = masks_shape[masks_shape.len() - 2] as usize;
+        let mask_w = masks_shape[masks_shape.len() - 1] as usize;
+
+        let best_idx = (0..num_masks)
+            .max_by(|&a, &b| {
+                scores_data[a]
+                    .partial_cmp(&scores_data[b])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .unwrap_or(0);
+
+        let mask_offset = best_idx * mask_h * mask_w;
+        let mask_slice = &masks_data[mask_offset..mask_offset + mask_h * mask_w];
+
+        // Map 256x256 mask logits back to original image coordinates
+        let mut min_x = self.orig_w;
+        let mut min_y = self.orig_h;
+        let mut max_x = 0u32;
+        let mut max_y = 0u32;
+        let mut fg_mask = vec![false; (self.orig_w * self.orig_h) as usize];
+
+        for y in 0..self.orig_h {
+            let my = ((y as f32 * self.scale / EDGESAM_DIM as f32) * mask_h as f32)
+                .floor()
+                .clamp(0.0, (mask_h - 1) as f32) as usize;
+            for x in 0..self.orig_w {
+                let mx = ((x as f32 * self.scale / EDGESAM_DIM as f32) * mask_w as f32)
+                    .floor()
+                    .clamp(0.0, (mask_w - 1) as f32) as usize;
+                if mask_slice[my * mask_w + mx] > 0.0 {
+                    fg_mask[(y * self.orig_w + x) as usize] = true;
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+
+        if min_x > max_x || min_y > max_y {
+            return None;
+        }
+
+        let crop_w = max_x - min_x + 1;
+        let crop_h = max_y - min_y + 1;
+        let mut sticker_img = RgbaImage::new(crop_w, crop_h);
+
+        for y in 0..crop_h {
+            for x in 0..crop_w {
+                let sx = min_x + x;
+                let sy = min_y + y;
+                if fg_mask[(sy * self.orig_w + sx) as usize] {
+                    let mut p = *src.get_pixel(sx, sy);
+                    p[3] = 255;
+                    sticker_img.put_pixel(x, y, p);
+                } else {
+                    sticker_img.put_pixel(x, y, Rgba([0, 0, 0, 0]));
+                }
+            }
+        }
+
+        Some(ExtractedSticker {
+            bounds_norm: (
+                min_x as f32 / self.orig_w as f32,
+                min_y as f32 / self.orig_h as f32,
+                crop_w as f32 / self.orig_w as f32,
+                crop_h as f32 / self.orig_h as f32,
+            ),
+            image: sticker_img,
+        })
+    }
 }
