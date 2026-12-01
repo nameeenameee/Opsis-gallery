@@ -1,7 +1,7 @@
 use crate::engine::PipelineEngine;
 use crate::state::EditState;
 use crate::sticker_extractor::{
-    extract_fallback_region_grow, ExtractedSticker, YoloDetectionCache,
+    extract_fallback_region_grow, EdgeSamCache, ExtractedSticker,
 };
 use image::RgbaImage;
 use std::path::Path;
@@ -11,7 +11,7 @@ pub struct EditorSession {
     pub file_path: String,
     pub original_dim: (u32, u32),
     pub proxy_source: RgbaImage,
-    yolo_cache: OnceLock<Option<YoloDetectionCache>>,
+    edgesam_cache: OnceLock<Option<EdgeSamCache>>,
 }
 
 impl EditorSession {
@@ -24,17 +24,17 @@ impl EditorSession {
             file_path: path.to_string(),
             original_dim,
             proxy_source,
-            yolo_cache: OnceLock::new(),
+            edgesam_cache: OnceLock::new(),
         })
     }
 
     pub fn extract_sticker(&self, seed_u: f32, seed_v: f32) -> Option<ExtractedSticker> {
         let cache = self
-            .yolo_cache
-            .get_or_init(|| YoloDetectionCache::build(&self.proxy_source));
+            .edgesam_cache
+            .get_or_init(|| EdgeSamCache::build(&self.proxy_source));
 
         match cache {
-            Some(yolo) => yolo.extract_at(&self.proxy_source, seed_u, seed_v),
+            Some(edgesam) => edgesam.extract_at(&self.proxy_source, seed_u, seed_v),
             None => extract_fallback_region_grow(&self.proxy_source, seed_u, seed_v, 40, 70),
         }
     }
